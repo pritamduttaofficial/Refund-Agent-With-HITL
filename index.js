@@ -363,47 +363,57 @@ const agent = createAgent({
 
 const config = { configurable: { thread_id: "refund-agent-cli" } };
 
-let result = await agent.invoke(
-  {
-    messages: [
+const rl = readline.createInterface({ input, output });
+
+try {
+  const userQuery = (await rl.question("Enter your refund query: ")).trim();
+
+  if (!userQuery) {
+    console.log("No query provided.");
+  } else {
+    let result = await agent.invoke(
       {
-        role: "user",
-        content: "Is there any refund requests, I want to refund them asap.",
+        messages: [
+          {
+            role: "user",
+            content: userQuery,
+          },
+        ],
       },
-    ],
-  },
-  config,
-);
-
-while (result.__interrupt__?.length) {
-  const rl = readline.createInterface({ input, output });
-  try {
-    const actionRequests = result.__interrupt__.flatMap(
-      (interrupt) => interrupt.value.actionRequests ?? [],
+      config,
     );
-    const decisions = [];
 
-    for (const action of actionRequests) {
-      console.log(`\nPending action: ${action.name}`);
-      if (action.description) {
-        console.log(action.description);
-      } else {
-        console.log("Args:", action.args);
+    while (result.__interrupt__?.length) {
+      const actionRequests = result.__interrupt__.flatMap(
+        (interrupt) => interrupt.value.actionRequests ?? [],
+      );
+      const decisions = [];
+
+      for (const action of actionRequests) {
+        console.log(`\nPending action: ${action.name}`);
+        if (action.description) {
+          console.log(action.description);
+        } else {
+          console.log("Args:", action.args);
+        }
+        const answer = (await rl.question("Approve refund? (y/n): "))
+          .trim()
+          .toLowerCase();
+        decisions.push(
+          answer === "y"
+            ? { type: "approve" }
+            : { type: "reject", message: "Refund rejected by reviewer." },
+        );
       }
-      const answer = (await rl.question("Approve refund? (y/n): "))
-        .trim()
-        .toLowerCase();
-      decisions.push(
-        answer === "y"
-          ? { type: "approve" }
-          : { type: "reject", message: "Refund rejected by reviewer." },
+
+      result = await agent.invoke(
+        new Command({ resume: { decisions } }),
+        config,
       );
     }
 
-    result = await agent.invoke(new Command({ resume: { decisions } }), config);
-  } finally {
-    rl.close();
+    console.log(result);
   }
+} finally {
+  rl.close();
 }
-
-console.log(result);
