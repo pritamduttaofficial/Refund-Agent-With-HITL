@@ -1,7 +1,10 @@
 // First install: npm install langchain zod @langchain/openai
-import { createAgent, tool } from "langchain";
+import { createAgent, humanInTheLoopMiddleware, tool } from "langchain";
+import { Command, MemorySaver } from "@langchain/langgraph";
 import * as z from "zod";
 import { ChatGroq } from "@langchain/groq";
+import readline from "node:readline/promises";
+import { stdin as input, stdout as output } from "node:process";
 
 process.loadEnvFile();
 
@@ -313,18 +316,94 @@ const refund = tool(
   },
 );
 
+const describeRefundEmails = (emails) => {
+  const selectedEmails = dummyEmails.filter((email) =>
+    emails.some(
+      (value) =>
+        value === email.id ||
+        value === email.from_email ||
+        value.toLowerCase().includes(email.id.toLowerCase()),
+    ),
+  );
+
+  if (selectedEmails.length === 0) {
+    return `No matching emails found for: ${emails.join(", ")}`;
+  }
+
+  return selectedEmails
+    .map((email, index) => {
+      return [
+        `${index + 1}. ${email.id} - ${email.subject}`,
+        `   From: ${email.from_name} <${email.from_email}>`,
+        `   Date: ${email.date}`,
+        `   Body: ${email.body.replace(/\n/g, " ")}`,
+      ].join("\n");
+    })
+    .join("\n\n");
+};
+
+const checkpointer = new MemorySaver();
+
 const agent = createAgent({
   model: llm,
   tools: [getEmails, refund],
+  checkpointer,
+  middleware: [
+    humanInTheLoopMiddleware({
+      interruptOn: {
+        refund: {
+          allowedDecisions: ["approve", "reject"],
+          description: (toolCall) =>
+            `Review these refund request emails before approval:\n\n${describeRefundEmails(toolCall.args.emails)}`,
+        },
+      },
+    }),
+  ],
 });
 
-console.log(
-  await agent.invoke({
+const config = { configurable: { thread_id: "refund-agent-cli" } };
+
+let result = await agent.invoke(
+  {
     messages: [
       {
         role: "user",
         content: "Is there any refund requests, I want to refund them asap.",
       },
     ],
-  }),
+  },
+  config,
 );
+
+while (result.__interrupt__?.length) {
+  const rl = readline.createInterface({ input, output });
+  try {
+    const actionRequests = result.__interrupt__.flatMap(
+      (interrupt) => interrupt.value.actionRequests ?? [],
+    );
+    const decisions = [];
+
+    for (const action of actionRequests) {
+      console.log(`\nPending action: ${action.name}`);
+      if (action.description) {
+        console.log(action.description);
+      } else {
+        console.log("Args:", action.args);
+      }
+      const answer = (await rl.question("Approve refund? (y/n): "))
+        .trim()
+        .toLowerCase();
+      decisions.push(
+        answer === "y"
+          ? { type: "approve" }
+          : { type: "reject", message: "Refund rejected by reviewer." },
+      );
+    }
+
+    result = await agent.invoke(new Command({ resume: { decisions } }), config);
+  } finally {
+    rl.close();
+  }
+}
+
+console.log(result);
